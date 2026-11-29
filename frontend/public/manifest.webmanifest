@@ -1,0 +1,22 @@
+{
+  "name": "Pulse — AI-агент для банківської виписки",
+  "short_name": "Pulse",
+  "start_url": "/#/agent",
+  "display": "standalone",
+  "background_color": "#E9EDF2",
+  "theme_color": "#1B2230",
+  "lang": "uk",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

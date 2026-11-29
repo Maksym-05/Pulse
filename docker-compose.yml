@@ -1,0 +1,16 @@
+# docker compose up  →  http://localhost:8000
+services:
+  pulse:
+    build: .
+    ports: ["127.0.0.1:8000:8000"]
+    env_file:
+      - path: backend/.env            # API key (optional): created by Pulse → Settings
+        required: false
+    environment:
+      PULSE_ADMIN_PASSWORD: ${PULSE_ADMIN_PASSWORD:?set PULSE_ADMIN_PASSWORD}
+      # PULSE_ALLOWED_HOSTS: pulse.bank.example
+      # PULSE_EMBED_ORIGINS: https://www.bank.example
+    volumes: ["pulse-data:/data"]
+    restart: unless-stopped
+volumes:
+  pulse-data:
