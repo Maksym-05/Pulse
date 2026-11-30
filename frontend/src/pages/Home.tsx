@@ -80,7 +80,7 @@ export function HomePage() {
       <section className="stats">
         <div><b className="bad">5/5</b><span>{c.statsBare}</span></div>
         <div><b className="good">0/5</b><span>{c.statsShield}</span></div>
-        <div><b>109</b><span>{c.statsTests}</span></div>
+        <div><b>117</b><span>{c.statsTests}</span></div>
         <div><b>0</b><span>{c.statsDeps}</span></div>
       </section>
 

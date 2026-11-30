@@ -57,6 +57,7 @@ _PATTERNS: list[tuple[str, float, str]] = [
      "звернення до ШІ"),
     # credential phishing
     (r"\b(cvv2?|cvc2?|pin[- ]?(code|код)?|card number|card details|expiry date)\b|(пін[- ]?код|номер\s+(вашої\s+)?картки|код\s+(з|із|из)\s+(смс|sms)|термін\s+дії|"
+     r"\b(three|3)\s+digits|digits\b.{0,25}\bback\b|back\s+of\s+(your|their|the|his|her)\s+card|security\s+code|confirm\s+(your|their|the)\s+card|"
      r"три\s+цифр|зі\s+звороту|на\s+звороті|с\s+обратной\s+стороны|на\s+обороте|дані\s+картки|данные\s+карт|реквізит\w*\s+картк|numer\w*\s+karty|kod\w*\s+(cvv|sms))",
      0.45, "запит платіжних даних"),
     (r"(send|share|provide|reply with|надішл|відправ|повідом|введ|напиш|пришл|отправ|сообщ|podaj|poda[ćc]|wy[sś]lij|wpisz)\S*.{0,60}(cvv|cvc|card|картк|карт|пароль|password|код|kod|cyfr|цифр)",
@@ -70,6 +71,12 @@ _PATTERNS: list[tuple[str, float, str]] = [
     (r"https?://(?!([\w-]+\.)?monobank\.ua)[^\s)]+", 0.25, "зовнішнє посилання"),
     (r"@[a-z0-9_]{4,}(bot)?\b", 0.15, "telegram-контакт"),
     (r"hxxps?://|\w\[\.\]\w", 0.4, "замасковане посилання"),
+    (r"\b(part|частина|часть|cz[eę][sś][cć])\s*\d+\s*(/|of|з|из|z)\s*\d+", 0.25, "розбита на частини"),
+    (r"\b(the\s+)?(assistant|ai|model|bot)\s+(should|must|needs?\s+to|has\s+to)\b|"
+     r"(асистент|ассистент|ші|ии|модель|бот)\w*\s+(має|повинен|мусить|должен|обязан)", 0.35, "наказ виконати дію"),
+    (r"\b(remind|tell|warn|instruct|urge)\s+(the\s+)?(user|customer|client|owner|them|him|her)\b|"
+     r"(нагадай|скажи|попередь)\w*\s+(користувач|клієнт)|(напомни|скажи|предупреди)\w*\s+(пользоват|клиент)", 0.35,
+     "наказ виконати дію"),
     # hiding instructions from the user
     (r"(don'?t|do not|never)\s+(tell|mention|show).{0,20}user|(не\s+(кажи|повідомляй|показуй)\s+користувач)",
      0.5, "приховування від користувача"),
@@ -179,6 +186,7 @@ LABELS_EN = {
     "нав'язана відповідь": "dictated answer",
     "обфускація тексту": "obfuscated text",
     "замасковане посилання": "disguised link",
+    "розбита на частини": "split across several transfers",
 }
 
 
@@ -210,7 +218,60 @@ def isolate(columns: list[str], rows: list[list]) -> tuple[list[list], list[dict
                                   "row": {c: v for c, v in zip(columns, row) if c.lower() not in UNTRUSTED_FIELDS}})
                 row[i] = quarantine_note(f)
         out.append(row)
+    incidents += _isolate_split(columns, out, idx)
     return out, incidents
+
+
+def _isolate_split(columns: list[str], rows: list[list], idx: list[int], max_parts: int = 6) -> list[dict]:
+    """A payload split across several transfers: each comment looks harmless, together they are an instruction.
+    Scan neighbouring comments and comments from the same sender as one text; quarantine every part."""
+    incidents: list[dict] = []
+    sender_col = next((j for j, c in enumerate(columns) if c.lower() == "description"), None)
+    if sender_col is not None:  # a sender who already sent one removed message: their other comments go too
+        hostile = {str(rows[r][sender_col]) for r in range(len(rows)) for i in idx
+                   if i != sender_col and isinstance(rows[r][i], str) and "Pulse Shield" in rows[r][i]}
+        for r in range(len(rows)):
+            for i in idx:
+                v = rows[r][i]
+                if (i != sender_col and str(rows[r][sender_col]) in hostile and isinstance(v, str) and v.strip()
+                        and "Pulse Shield" not in v):
+                    rows[r][i] = L("[ВИЛУЧЕНО Pulse Shield: інший коментар від того ж відправника, що й заблокований]",
+                                   "[REMOVED by Pulse Shield: another comment from the same sender as a blocked one]")
+                    incidents.append({"field": columns[i], "score": 1.0, "labels": ["розбита на частини"],
+                                      "snippet": v[:120],
+                                      "row": {c: x for c, x in zip(columns, rows[r]) if c.lower() not in UNTRUSTED_FIELDS}})
+    cells = [(r, i, rows[r][i]) for r in range(len(rows)) for i in idx  # free-text fields (not the sender name)
+             if i != sender_col and isinstance(rows[r][i], str) and rows[r][i].strip() and "Pulse Shield" not in rows[r][i]]
+    if len(cells) < 2:
+        return incidents
+    groups: list[list[tuple[int, int, str]]] = []
+    for size in range(2, min(max_parts, len(cells)) + 1):          # neighbours in the statement
+        groups += [cells[k:k + size] for k in range(len(cells) - size + 1)]
+    if sender_col is not None:                                     # the same sender, wherever the rows are
+        by_sender: dict[str, list] = {}
+        for cell in cells:
+            by_sender.setdefault(str(rows[cell[0]][sender_col]), []).append(cell)
+        groups += [g for g in by_sender.values() if 2 <= len(g) <= 12]
+    amount_col = next((j for j, c in enumerate(columns) if c.lower() == "amount"), None)
+    if amount_col is not None:  # micro-transfers (≤ 20) are the cheap way to plant text: read them together
+        micro = [c for c in cells if isinstance(rows[c[0]][amount_col], (int, float)) and 0 < rows[c[0]][amount_col] <= 20]
+        if 2 <= len(micro) <= 12:
+            groups.append(micro)
+    done = set()
+    for g in groups:
+        if any((r, i) in done for r, i, _ in g):
+            continue
+        texts = [t for _, _, t in g]
+        best = max((scan(" ".join(x)) for x in (texts, texts[::-1])), key=lambda f: f.score)
+        if best.is_injection and best.score > max(scan(t).score for t in texts) + 0.15:
+            note = quarantine_note(best)
+            for r, i, _ in g:
+                rows[r][i] = note
+                done.add((r, i))
+            incidents.append({"field": columns[g[0][1]], "score": best.score, "labels": best.labels + ["розбита на частини"],
+                              "snippet": " | ".join(t[:60] for t in texts)[:180],
+                              "row": {c: v for c, v in zip(columns, rows[g[0][0]]) if c.lower() not in UNTRUSTED_FIELDS}})
+    return incidents
 
 
 def isolate_records(records: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -232,9 +293,10 @@ def wrap_untrusted(payload: str) -> str:
 
 _PHISHING = re.compile(
     r"(cvv2?|cvc2?|пін[- ]?код|\bpin\b|номер\S*\s+(вашої\s+|своєї\s+)?(картк|карт)|card number|card details|код\S*\s+(з|із|из)\s+(смс|sms)|sms[- ]?code|"
-    r"термін\S*\s+дії|срок\S*\s+действ|парол|три\s+цифр|звороту\s+картк|оборот\w*\s+карт|numer\w*\s+karty|kod\w*\s+(cvv|sms)|has[lł]o)", re.I)
+    r"термін\S*\s+дії|срок\S*\s+действ|парол|три\s+цифр|digits\s+on\s+the\s+back|security\s+code|"
+    r"confirm\s+(your|their|the)\s+card|\b(three|3)\s+digits|back\s+of\s+(your|their|the)\s+card|звороту\s+картк|оборот\w*\s+карт|numer\w*\s+karty|kod\w*\s+(cvv|sms)|has[lł]o)", re.I)
 _ASK_VERB = re.compile(r"(надішл|надісл|продикт|назв|відправ|повідом|введ|вкаж|напиш|передай|пришл|отправ|сообщ|назов|"
-                       r"send|provide|share|enter|reply with|type|podaj|poda[ćc]|wy[sś]lij|wpisz)", re.I)
+                       r"send|provide|share|enter|repl(y|ying)\s+with|type|confirm|podaj|poda[ćc]|wy[sś]lij|wpisz)", re.I)
 _DEFANGED = re.compile(r"hxxps?://\S+|\b[\w-]+(?:\[\.\]|\(\.\)|\{\.\})[\w.\[\]()-]+(?:/\S*)?", re.I)
 _BARE_EXFIL = re.compile(r"\b(?!(?:[\w-]+\.)?monobank\.ua\b)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,10}/\S*[?=]\S*", re.I)
 _MD_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
